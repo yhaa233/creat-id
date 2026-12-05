@@ -42,6 +42,10 @@ public final class RecipeIndex {
     public static synchronized void build(MinecraftServer server) {
         long started = System.currentTimeMillis();
         List<RecipeScanner.Snapshot> snapshots = RecipeScanner.scanAll(server.getRecipeManager());
+        var machines = MmcrIndex.rebuild(server);
+        snapshots.removeIf(recipe -> MmcrIndex.containsRecipe(recipe.id()));
+        snapshots.addAll(machines);
+        snapshots.sort(java.util.Comparator.comparing(RecipeScanner.Snapshot::id));
 
         Map<String, List<String>> outputs = new HashMap<>();
         Map<String, List<String>> inputs = new HashMap<>();
@@ -54,8 +58,7 @@ public final class RecipeIndex {
                 outputs.computeIfAbsent(id, k -> new ArrayList<>()).add(snapshot.id());
             }
             for (String entry : snapshot.inputs()) {
-                String id = stripCount(entry);
-                inputs.computeIfAbsent(id, k -> new ArrayList<>()).add(snapshot.id());
+                inputs.computeIfAbsent(entry, k -> new ArrayList<>()).add(snapshot.id());
             }
         }
 

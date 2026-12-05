@@ -21,6 +21,7 @@ public class CreatId {
     public CreatId(IEventBus modEventBus) {
         NeoForge.EVENT_BUS.addListener(this::onRegisterCommands);
         NeoForge.EVENT_BUS.addListener(this::onServerStarted);
+        NeoForge.EVENT_BUS.addListener(this::onDatapackSync);
         LOGGER.info("creat-id loaded: recipe probing is read-only");
     }
 
@@ -43,6 +44,10 @@ public class CreatId {
         } catch (Throwable t) {
             LOGGER.error("startup recipe dump failed", t);
         }
+    }
+
+    private void onDatapackSync(net.neoforged.neoforge.event.OnDatapackSyncEvent event) {
+        if (event.getPlayer() == null) RecipeIndex.build(event.getPlayerList().getServer());
     }
 
     private void onRegisterCommands(RegisterCommandsEvent event) {
