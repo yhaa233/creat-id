@@ -43,8 +43,11 @@ public final class RecipeIndex {
         long started = System.currentTimeMillis();
         List<RecipeScanner.Snapshot> snapshots = RecipeScanner.scanAll(server.getRecipeManager());
         var machines = MmcrIndex.rebuild(server);
-        snapshots.removeIf(recipe -> MmcrIndex.containsRecipe(recipe.id()));
+        var multiblocks = MultiblockRecipeIndex.rebuild(server);
+        snapshots.removeIf(recipe -> MmcrIndex.containsRecipe(recipe.id())
+                || MultiblockRecipeIndex.containsRecipe(recipe.id()));
         snapshots.addAll(machines);
+        snapshots.addAll(multiblocks);
         snapshots.sort(java.util.Comparator.comparing(RecipeScanner.Snapshot::id));
 
         Map<String, List<String>> outputs = new HashMap<>();
@@ -108,6 +111,30 @@ public final class RecipeIndex {
         RecipeScanner.Snapshot snapshot = byId.get(recipeId);
         return snapshot == null ? List.of() : snapshot.outputs();
     }
+    /** 该配方是否来自多方块机器索引（MMCR / Mekanism / 极限反应堆 / MBD2）。 */
+    public static boolean isMultiblock(String recipeId) {
+        return MmcrIndex.containsRecipe(recipeId) || MultiblockRecipeIndex.containsRecipe(recipeId);
+    }
+
+    /**
+     * 批量导出全部索引配方，供外部模组（如 JEI 展示）一次性读取，避免逐条反射开销。
+     * 每条记录为 5 元数组：{@code [id, type, slotsJoinedBySemicolon, outputsJoinedByComma, "1"|"0"(是否多方块)]}。
+     */
+    public static List<String[]> exportAll() {
+        List<RecipeScanner.Snapshot> snapshots = all;
+        List<String[]> out = new ArrayList<>(snapshots.size());
+        for (RecipeScanner.Snapshot snap : snapshots) {
+            out.add(new String[]{
+                    snap.id(),
+                    snap.type(),
+                    String.join(";", snap.slots()),
+                    String.join(",", snap.outputs()),
+                    isMultiblock(snap.id()) ? "1" : "0"
+            });
+        }
+        return out;
+    }
+
     /** Output ids (without counts) of one recipe. */
     public static List<String> outputsOf(String recipeId) {
         RecipeScanner.Snapshot snapshot = byId.get(recipeId);
@@ -116,8 +143,7 @@ public final class RecipeIndex {
         }
         List<String> out = new ArrayList<>();
         for (String entry : snapshot.outputs()) {
-            int at = entry.lastIndexOf('x');
-            out.add(at > 0 ? entry.substring(0, at) : entry);
+            out.add(stripCount(entry));
         }
         return out;
     }
@@ -149,6 +175,19 @@ public final class RecipeIndex {
 
     private static String stripCount(String entry) {
         int at = entry.lastIndexOf('x');
-        return at > 0 ? entry.substring(0, at) : entry;
+        if (at > 0 && at + 1 < entry.length()) {
+            boolean digits = true;
+            for (int i = at + 1; i < entry.length(); i++) {
+                char c = entry.charAt(i);
+                if (c < '0' || c > '9') {
+                    digits = false;
+                    break;
+                }
+            }
+            if (digits) {
+                return entry.substring(0, at);
+            }
+        }
+        return entry;
     }
 }

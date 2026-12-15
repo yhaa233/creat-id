@@ -17,8 +17,39 @@ import java.util.Optional;
  */
 public final class MekanismCompat {
     private static Boolean loaded;
+    private static boolean registryChecked;
+    private static Object chemicalRegistry;
+    private static Method registryContainsKey;
 
     private MekanismCompat() {
+    }
+
+    /** 判断某个注册名是否是已注册的 Mekanism 化学品（避免净化阶段误删化学品输入槽）。 */
+    public static boolean isRegisteredChemical(net.minecraft.resources.ResourceLocation rl) {
+        if (!isLoaded() || rl == null) {
+            return false;
+        }
+        if (!registryChecked) {
+            registryChecked = true;
+            try {
+                Class<?> api = Class.forName("mekanism.api.MekanismAPI");
+                chemicalRegistry = api.getField("CHEMICAL_REGISTRY").get(null);
+                registryContainsKey = chemicalRegistry.getClass()
+                        .getMethod("containsKey", net.minecraft.resources.ResourceLocation.class);
+            } catch (Throwable ignored) {
+                chemicalRegistry = null;
+                registryContainsKey = null;
+            }
+        }
+        if (chemicalRegistry == null || registryContainsKey == null) {
+            return false;
+        }
+        try {
+            Object res = registryContainsKey.invoke(chemicalRegistry, rl);
+            return res instanceof Boolean b && b;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     public static boolean isLoaded() {
