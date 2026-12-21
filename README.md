@@ -1,6 +1,6 @@
 # creat-id
 
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1-green.svg)](#)
 [![NeoForge](https://img.shields.io/badge/NeoForge-21.1.x-orange.svg)](#)
 
@@ -79,4 +79,4 @@ CreatIdCompat.outputAmountsOf(recipeId) // 配方的产物数量
 
 ## 许可证
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE)
