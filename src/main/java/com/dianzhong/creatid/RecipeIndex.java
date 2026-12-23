@@ -8,6 +8,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 配方索引：进游戏自动建立一次，之后所有查询都走内存，不再重复遍历。
@@ -20,6 +21,9 @@ import java.util.Map;
  */
 public final class RecipeIndex {
     private static volatile boolean ready;
+    private static final AtomicLong REVISION = new AtomicLong(0L);
+    private static final AtomicLong BUILD_REVISION = new AtomicLong(0L);
+    private static volatile int jeiPatchedCount;
     private static List<RecipeScanner.Snapshot> all = List.of();
     /** 产物 id → 产出它的配方 id 列表 */
     private static Map<String, List<String>> byOutput = Map.of();
@@ -50,6 +54,35 @@ public final class RecipeIndex {
         snapshots.addAll(multiblocks);
         snapshots.sort(java.util.Comparator.comparing(RecipeScanner.Snapshot::id));
 
+        // 服务端/单人启动时自动加载已持久化的 JEI 补全覆盖表（支持独立多人服务器）
+        Map<String, JeiRecipeMerge.JeiPatch> savedOverrides =
+                JeiRecipeMerge.loadOverrides(JeiRecipeMerge.OVERRIDE_FILE);
+        int patchedFromFile = 0;
+        if (!savedOverrides.isEmpty()) {
+            for (int i = 0; i < snapshots.size(); i++) {
+                RecipeScanner.Snapshot snap = snapshots.get(i);
+                JeiRecipeMerge.JeiPatch patch = savedOverrides.get(snap.id());
+                if (patch == null) {
+                    continue;
+                }
+                RecipeScanner.Snapshot merged =
+                        JeiRecipeMerge.mergeSnapshot(snap, patch.slots(), patch.outputs());
+                if (merged != snap) {
+                    snapshots.set(i, merged);
+                    patchedFromFile++;
+                }
+            }
+        }
+        jeiPatchedCount = patchedFromFile;
+        publish(snapshots);
+        BUILD_REVISION.incrementAndGet();
+
+        CreatId.LOGGER.info("recipe index ready: {} recipes, {} outputs, {} inputs, {} JEI overrides ({} ms)",
+                all.size(), byOutput.size(), byInput.size(), patchedFromFile,
+                System.currentTimeMillis() - started);
+    }
+
+    private static void publish(List<RecipeScanner.Snapshot> snapshots) {
         Map<String, List<String>> outputs = new HashMap<>();
         Map<String, List<String>> inputs = new HashMap<>();
         Map<String, RecipeScanner.Snapshot> ids = new HashMap<>();
@@ -70,10 +103,86 @@ public final class RecipeIndex {
         byInput = Collections.unmodifiableMap(inputs);
         byId = Collections.unmodifiableMap(ids);
         ready = true;
+        REVISION.incrementAndGet();
+    }
 
-        CreatId.LOGGER.info("recipe index ready: {} recipes, {} outputs, {} inputs ({} ms)",
-                all.size(), byOutput.size(), byInput.size(),
-                System.currentTimeMillis() - started);
+    /**
+     * 将 JEI 对比得到的补丁安全合并到当前索引（永不缩小数量，只补全遗漏原料/产物与取最大数量）。
+     *
+     * @param patches 配方 ID → JEI 合并补丁
+     * @param source  来源标签（用于日志）
+     * @param persist 是否同步持久化到 {@code config/creat_id/jei_overrides.tsv}
+     * @return 实际发生变化的配方数量
+     */
+    public static synchronized int applyJeiPatches(
+            Map<String, JeiRecipeMerge.JeiPatch> patches,
+            String source,
+            boolean persist
+    ) {
+        if (patches == null || patches.isEmpty()) {
+            return 0;
+        }
+        int changed = 0;
+        if (ready && !all.isEmpty()) {
+            List<RecipeScanner.Snapshot> updated = new ArrayList<>(all);
+            for (int i = 0; i < updated.size(); i++) {
+                RecipeScanner.Snapshot snap = updated.get(i);
+                JeiRecipeMerge.JeiPatch patch = patches.get(snap.id());
+                if (patch == null) {
+                    continue;
+                }
+                RecipeScanner.Snapshot merged =
+                        JeiRecipeMerge.mergeSnapshot(snap, patch.slots(), patch.outputs());
+                if (merged != snap) {
+                    updated.set(i, merged);
+                    changed++;
+                }
+            }
+            if (changed > 0) {
+                jeiPatchedCount += changed;
+                publish(updated);
+                CreatId.LOGGER.info("Applied {} JEI recipe patches from {} (revision={})",
+                        changed, source, REVISION.get());
+            }
+        }
+        if (persist) {
+            Map<String, JeiRecipeMerge.JeiPatch> combined =
+                    new LinkedHashMap<>(JeiRecipeMerge.loadOverrides(JeiRecipeMerge.OVERRIDE_FILE));
+            for (var entry : patches.entrySet()) {
+                JeiRecipeMerge.JeiPatch incoming = entry.getValue();
+                JeiRecipeMerge.JeiPatch prev = combined.get(entry.getKey());
+                if (prev == null) {
+                    combined.put(entry.getKey(), incoming);
+                } else {
+                    List<String> slots = JeiRecipeMerge.mergeSlots(prev.slots(), incoming.slots());
+                    List<String> outs = JeiRecipeMerge.mergeOutputs(prev.outputs(), incoming.outputs());
+                    combined.put(entry.getKey(), new JeiRecipeMerge.JeiPatch(entry.getKey(), slots, outs));
+                }
+            }
+            JeiRecipeMerge.saveOverrides(JeiRecipeMerge.OVERRIDE_FILE, combined);
+        }
+        return changed;
+    }
+
+    /** 重新读取 {@code config/creat_id/jei_overrides.tsv} 并合并进当前索引。 */
+    public static synchronized int reloadJeiOverrides() {
+        Map<String, JeiRecipeMerge.JeiPatch> saved =
+                JeiRecipeMerge.loadOverrides(JeiRecipeMerge.OVERRIDE_FILE);
+        return applyJeiPatches(saved, "file-reload", false);
+    }
+
+    /** 索引总版本号（每次 build 或 JEI 补全应用时递增，供外部模组如星渊仪感知更新）。 */
+    public static long revision() {
+        return REVISION.get();
+    }
+
+    /** 全量扫描版本号（仅在 build 重建时递增，用于触发 JEI 重新对比）。 */
+    public static long buildRevision() {
+        return BUILD_REVISION.get();
+    }
+
+    public static int jeiPatchedCount() {
+        return jeiPatchedCount;
     }
 
     public static boolean isReady() {

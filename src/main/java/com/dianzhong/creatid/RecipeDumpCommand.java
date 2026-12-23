@@ -38,7 +38,33 @@ public final class RecipeDumpCommand {
                         .then(Commands.argument("item", StringArgumentType.greedyString())
                                 .executes(ctx -> find(ctx, StringArgumentType.getString(ctx, "item"), false))))
                 .then(Commands.literal("count")
-                        .executes(RecipeDumpCommand::count)));
+                        .executes(RecipeDumpCommand::count))
+                .then(Commands.literal("jei")
+                        .then(Commands.literal("status")
+                                .executes(RecipeDumpCommand::jeiStatus))
+                        .then(Commands.literal("reload")
+                                .executes(RecipeDumpCommand::jeiReload))));
+    }
+
+    private static int jeiStatus(CommandContext<CommandSourceStack> ctx) {
+        MinecraftServer server = ctx.getSource().getServer();
+        RecipeIndex.ensure(server);
+        int patched = RecipeIndex.jeiPatchedCount();
+        long rev = RecipeIndex.revision();
+        int fileCount = JeiRecipeMerge.loadOverrides(JeiRecipeMerge.OVERRIDE_FILE).size();
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "JEI 补全状态：已生效 " + patched + " 条，索引版本 " + rev
+                        + "，本地覆盖表 " + fileCount + " 条 (" + JeiRecipeMerge.OVERRIDE_FILE + ")"), false);
+        return patched;
+    }
+
+    private static int jeiReload(CommandContext<CommandSourceStack> ctx) {
+        MinecraftServer server = ctx.getSource().getServer();
+        RecipeIndex.ensure(server);
+        int applied = RecipeIndex.reloadJeiOverrides();
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "已从 " + JeiRecipeMerge.OVERRIDE_FILE + " 重新加载并应用 " + applied + " 条 JEI 配方补全"), false);
+        return applied;
     }
 
     private static int count(CommandContext<CommandSourceStack> ctx) {

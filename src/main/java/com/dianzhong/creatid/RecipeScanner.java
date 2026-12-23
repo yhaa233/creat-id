@@ -58,10 +58,138 @@ public final class RecipeScanner {
     public static List<Snapshot> scanAll(RecipeManager manager) {
         List<Snapshot> out = new ArrayList<>();
         for (RecipeHolder<?> holder : manager.getRecipes()) {
-            out.add(scan(holder));
+            if (isMekanismRotary(holder.value())) {
+                out.addAll(scanMekanismRotary(holder));
+            } else {
+                out.add(scan(holder));
+            }
         }
         out.sort(Comparator.comparing(Snapshot::id));
         return out;
+    }
+
+    private static boolean isMekanismRotary(Object recipe) {
+        if (recipe == null) {
+            return false;
+        }
+        for (Class<?> c = recipe.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            if (c.getName().equals("mekanism.api.recipes.RotaryRecipe")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Mekanism 回旋式气液转换机：单条 RotaryRecipe 同时包含两个相反方向，拆分为两条独立配方：
+     * <ul>
+     *   <li>{@code <id>/fluid_to_chemical}（type={@code mekanism:rotary_fluid_to_chemical}）：流体 → 化学品</li>
+     *   <li>{@code <id>/chemical_to_fluid}（type={@code mekanism:rotary_chemical_to_fluid}）：化学品 → 流体</li>
+     * </ul>
+     */
+    private static List<Snapshot> scanMekanismRotary(RecipeHolder<?> holder) {
+        List<Snapshot> results = new ArrayList<>(2);
+        String baseId = String.valueOf(holder.id());
+        Object recipe = holder.value();
+        try {
+            Object hasF2C = recipe.getClass().getMethod("hasFluidToChemical").invoke(recipe);
+            if (Boolean.TRUE.equals(hasF2C)) {
+                List<String> inSlots = new ArrayList<>();
+                collectSlots(recipe.getClass().getMethod("getFluidInput").invoke(recipe), inSlots);
+                purifySlots(inSlots, true, false);
+                List<String> outList = new ArrayList<>();
+                collectOutputsDeep(recipe.getClass().getMethod("getChemicalOutputDefinition").invoke(recipe), outList, 0);
+                List<String> mergedOut = mergeRotaryOutputs(outList);
+                if (!inSlots.isEmpty() && !mergedOut.isEmpty()) {
+                    results.add(new Snapshot(
+                            baseId + "/fluid_to_chemical",
+                            "mekanism:rotary_fluid_to_chemical",
+                            flattenSlots(inSlots),
+                            mergedOut,
+                            inSlots));
+                }
+            }
+        } catch (Throwable t) {
+            CreatId.LOGGER.debug("Rotary fluid->chemical scan skipped for {}: {}", baseId, t.getMessage());
+        }
+        try {
+            Object hasC2F = recipe.getClass().getMethod("hasChemicalToFluid").invoke(recipe);
+            if (Boolean.TRUE.equals(hasC2F)) {
+                List<String> inSlots = new ArrayList<>();
+                collectSlots(recipe.getClass().getMethod("getChemicalInput").invoke(recipe), inSlots);
+                purifySlots(inSlots, false, true);
+                List<String> outList = new ArrayList<>();
+                collectOutputsDeep(recipe.getClass().getMethod("getFluidOutputDefinition").invoke(recipe), outList, 0);
+                List<String> mergedOut = mergeRotaryOutputs(outList);
+                if (!inSlots.isEmpty() && !mergedOut.isEmpty()) {
+                    results.add(new Snapshot(
+                            baseId + "/chemical_to_fluid",
+                            "mekanism:rotary_chemical_to_fluid",
+                            flattenSlots(inSlots),
+                            mergedOut,
+                            inSlots));
+                }
+            }
+        } catch (Throwable t) {
+            CreatId.LOGGER.debug("Rotary chemical->fluid scan skipped for {}: {}", baseId, t.getMessage());
+        }
+        if (results.isEmpty()) {
+            results.add(scan(holder));
+        }
+        return results;
+    }
+
+    private static void purifySlots(List<String> slots, boolean allowFluid, boolean allowChemical) {
+        for (int si = 0; si < slots.size(); si++) {
+            String slot = slots.get(si);
+            int at = slot.lastIndexOf('#');
+            String idsPart = at > 0 ? slot.substring(0, at) : slot;
+            String amountPart = at > 0 ? slot.substring(at) : "#1";
+            List<String> keep = new ArrayList<>();
+            for (String rawId : idsPart.split("\\|")) {
+                String entry = rawId.trim();
+                var rl = ResourceLocation.tryParse(entry);
+                if (rl == null || entry.equals("minecraft:empty") || entry.equals("minecraft:air")) {
+                    continue;
+                }
+                boolean ok = (allowFluid && BuiltInRegistries.FLUID.containsKey(rl))
+                        || (allowChemical && MekanismCompat.isRegisteredChemical(rl));
+                if (ok) {
+                    keep.add(entry);
+                }
+            }
+            if (keep.isEmpty()) {
+                slots.remove(si);
+                si--;
+            } else {
+                slots.set(si, String.join("|", keep) + amountPart);
+            }
+        }
+    }
+
+    private static List<String> mergeRotaryOutputs(List<String> raw) {
+        java.util.LinkedHashMap<String, Long> merged = new java.util.LinkedHashMap<>();
+        mergeMethodOutputs(merged, raw);
+        List<String> out = new ArrayList<>(merged.size());
+        for (var e : merged.entrySet()) {
+            out.add(e.getKey() + "x" + e.getValue());
+        }
+        return out;
+    }
+
+    private static List<String> flattenSlots(List<String> slots) {
+        LinkedHashSet<String> flatSet = new LinkedHashSet<>();
+        for (String slot : slots) {
+            int hash = slot.lastIndexOf('#');
+            String options = hash > 0 ? slot.substring(0, hash) : slot;
+            for (String option : options.split("\\|")) {
+                String trimmed = option.trim();
+                if (!trimmed.isEmpty()) {
+                    flatSet.add(trimmed);
+                }
+            }
+        }
+        return new ArrayList<>(flatSet);
     }
 
     public static Snapshot scan(RecipeHolder<?> holder) {
@@ -268,6 +396,7 @@ public final class RecipeScanner {
     }
 
     private static void collectFallbackFields(Object recipe, List<String> out) {
+        Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         for (Field field : hierarchyFields(recipe.getClass())) {
             String fieldName = field.getName().toLowerCase(Locale.ROOT);
             if (fieldName.contains("output") || fieldName.contains("result")
@@ -276,8 +405,13 @@ public final class RecipeScanner {
             }
             try {
                 Object value = field.get(recipe);
-                if (value != null) {
-                    collectSlots(value, out);
+                if (value == null || seen.contains(value)) {
+                    continue;
+                }
+                int before = out.size();
+                collectSlots(value, out);
+                if (out.size() > before) {
+                    seen.add(value);
                 }
             } catch (Throwable ignored) {
                 // 跳过
@@ -742,21 +876,8 @@ public final class RecipeScanner {
     // 输入：按槽分组版（系统性优先读取带真实数量的输入）
     // ------------------------------------------------------------------
 
-    /** 只参与、不消耗的催化剂（神秘农业注魔水晶等）。 */
-    private static final Set<String> CATALYSTS = Set.of(
-            "mysticalagriculture:infusion_crystal",
-            "mysticalagriculture:master_infusion_crystal",
-            "mysticalagriculture:awakened_supremium_essence_crystal");
-
-    private static boolean isCatalystSlot(String slot) {
-        int at = slot.lastIndexOf('#');
-        String ids = at > 0 ? slot.substring(0, at) : slot;
-        for (String id : ids.split("\\|")) {
-            if (!CATALYSTS.contains(id.trim())) {
-                return false;
-            }
-        }
-        return true;
+    public static boolean isCatalystSlot(String slot) {
+        return JeiRecipeMerge.isCatalystSlot(slot);
     }
 
     private static List<String> slots(Object recipe) {
@@ -772,6 +893,12 @@ public final class RecipeScanner {
         }
 
         // ---- 少量特殊结构配方专用适配 ----
+        if (collectSmithing(recipe, out)) {
+            return out;
+        }
+        if (collectExtremeSmithing(recipe, out)) {
+            return out;
+        }
         if (collectDraconicFusion(recipe, out)) {
             return out;
         }
@@ -820,31 +947,60 @@ public final class RecipeScanner {
         }
         richMethods.sort(Comparator.comparing(Method::getName));
         Set<Object> seenReturnObjects = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<String> populatedProps = new java.util.HashSet<>();
+        boolean foundPrimaryItemMethod = false;
         for (Method method : richMethods) {
+            String prop = canonicalInputProperty(method.getName());
+            if (populatedProps.contains(prop)) {
+                continue;
+            }
             try {
                 Object value = method.invoke(recipe);
-                if (value == null || !seenReturnObjects.add(value)) {
+                if (value == null || seenReturnObjects.contains(value)) {
                     continue;
                 }
+                int before = out.size();
                 collectSlots(value, out);
+                // 仅当该方法实际产出槽位时才记入 seenReturnObjects：
+                // 避免像 Avaritia InfinityCatalystCraftRecipe / EternalSingularityCraftRecipe 那样，
+                // 父类 getInputs() 在 getIngredients() 惰性初始化前返回空列表并提前占坑，导致第三阶段
+                // getIngredients() 填充完同一个列表实例后被误判为“已扫描”而跳过，最终退回全字段兜底把
+                // originalInputs 与 inputs 重复扫两遍使全部材料数量翻倍。
+                if (out.size() > before) {
+                    seenReturnObjects.add(value);
+                    populatedProps.add(prop);
+                    String low = method.getName().toLowerCase(Locale.ROOT);
+                    boolean isCatalystOnly = low.equals("getcatalyst") || low.equals("catalyst");
+                    if (!isCatalystOnly && hasAnyItemSlot(out.subList(before, out.size()))) {
+                        foundPrimaryItemMethod = true;
+                    }
+                }
             } catch (Throwable ignored) {
                 // 该方法不可用
             }
         }
 
-        // ---- 第二阶段：若尚未采集到任何物品输入，扫描带数量的非输出字段（如 IE 的 input0/input1、Apotheosis 的 top/left/right）----
-        if (!hasAnyItemSlot(out)) {
+        // ---- 第二阶段：若尚未采集到非催化剂的主物品输入，扫描带数量的非输出字段 ----
+        if (!foundPrimaryItemMethod) {
+            int beforeFields = out.size();
             collectRichCountedFields(recipe, out, seenReturnObjects);
+            if (hasAnyItemSlot(out.subList(beforeFields, out.size()))) {
+                foundPrimaryItemMethod = true;
+            }
         }
 
-        // ---- 第三阶段：仅在前面未拿到物品输入时，才回退到原版 getIngredients() ----
-        if (!hasAnyItemSlot(out)) {
+        // ---- 第三阶段：仅在前面未拿到主物品输入时，才回退到原版 getIngredients() ----
+        if (!foundPrimaryItemMethod) {
             try {
                 Method getIngredients = recipe.getClass().getMethod("getIngredients");
                 if (getIngredients.getParameterCount() == 0) {
                     Object raw = getIngredients.invoke(recipe);
-                    if (raw != null && seenReturnObjects.add(raw)) {
+                    if (raw != null && !seenReturnObjects.contains(raw)) {
+                        int before = out.size();
                         collectSlots(raw, out);
+                        if (out.size() > before) {
+                            seenReturnObjects.add(raw);
+                        }
                     }
                 }
             } catch (Throwable ignored) {
@@ -853,6 +1009,14 @@ public final class RecipeScanner {
         }
 
         return out;
+    }
+
+    private static String canonicalInputProperty(String methodName) {
+        String low = methodName.toLowerCase(Locale.ROOT);
+        if (low.startsWith("get") && low.length() > 3) {
+            return low.substring(3);
+        }
+        return low;
     }
 
     private static boolean isRichInputMethod(Method method) {
@@ -911,16 +1075,24 @@ public final class RecipeScanner {
                     || ftype.contains("genericstack") || ftype.contains("tuple")
                     || fname.equals("input0") || fname.equals("input1") || fname.equals("input")
                     || fname.equals("inputs") || fname.equals("additives")
+                    || fname.equals("ingredient") || fname.equals("item") || fname.equals("items")
+                    || fname.equals("primary") || fname.equals("secondary")
+                    || fname.equals("template") || fname.equals("addition")
+                    || fname.equals("material") || fname.equals("materials")
                     || fname.equals("base") || fname.equals("top") || fname.equals("left") || fname.equals("right");
             if (!looksCountedOrInput) {
                 continue;
             }
             try {
                 Object val = field.get(recipe);
-                if (val == null || !seen.add(val)) {
+                if (val == null || seen.contains(val)) {
                     continue;
                 }
+                int before = extra.size();
                 collectSlots(val, extra);
+                if (extra.size() > before) {
+                    seen.add(val);
+                }
             } catch (Throwable ignored) {
                 // 跳过
             }
@@ -956,6 +1128,39 @@ public final class RecipeScanner {
                     return true;
                 }
             }
+        }
+        return false;
+    }
+
+    /** 原版及衍生锻造台配方（SmithingTransformRecipe / SmithingTrimRecipe）：采集 template + base + addition。 */
+    private static boolean collectSmithing(Object recipe, List<String> out) {
+        if (!(recipe instanceof net.minecraft.world.item.crafting.SmithingRecipe)) {
+            return false;
+        }
+        int before = out.size();
+        for (String fieldName : new String[]{"template", "base", "addition"}) {
+            Object val = readField(recipe, fieldName);
+            if (val != null) {
+                collectSlots(val, out);
+            }
+        }
+        return out.size() > before;
+    }
+
+    /** Re-Avaritia 终极锻造台（ExtremeSmithingRecipe）：由 getIngredients() 完整返回 1 模板 + 1 基底 + 3 附加槽。 */
+    private static boolean collectExtremeSmithing(Object recipe, List<String> out) {
+        if (!recipe.getClass().getName().equals("committee.nova.mods.avaritia.common.crafting.recipe.ExtremeSmithingRecipe")) {
+            return false;
+        }
+        try {
+            Object raw = recipe.getClass().getMethod("getIngredients").invoke(recipe);
+            if (raw != null) {
+                int before = out.size();
+                collectSlots(raw, out);
+                return out.size() > before;
+            }
+        } catch (Throwable ignored) {
+            // 回退通用扫描
         }
         return false;
     }
@@ -1625,7 +1830,8 @@ public final class RecipeScanner {
         // 通用带数量包装（SizedIngredient / SizedFluidIngredient / IngredientStack / IngredientWithSize /
         // OverloadProcessingIngredient / LightningSimulationIngredient / CountedIngredient / ItemInput / InputSlot 等）
         for (String accessor : new String[]{
-                "ingredient", "getIngredient", "getBaseIngredient", "getInput", "input", "fluid", "getFluid", "get"
+                "ingredient", "getIngredient", "getBaseIngredient", "getInput", "input",
+                "stack", "getStack", "item", "getItem", "fluid", "getFluid", "get"
         }) {
             try {
                 Method m = value.getClass().getMethod(accessor);
@@ -1743,7 +1949,7 @@ public final class RecipeScanner {
     }
 
     private static long readPositiveCount(Object target, long fallback) {
-        for (String name : new String[]{"count", "getCount", "amount", "getAmount"}) {
+        for (String name : new String[]{"count", "getCount", "amount", "getAmount", "size", "getSize", "quantity", "getQuantity"}) {
             try {
                 Method m = target.getClass().getMethod(name);
                 if (m.getParameterCount() != 0) {
@@ -1755,6 +1961,12 @@ public final class RecipeScanner {
                 }
             } catch (Throwable ignored) {
                 // 尝试下一个名字
+            }
+        }
+        for (String fieldName : new String[]{"count", "amount", "size", "quantity"}) {
+            Object raw = readField(target, fieldName);
+            if (raw instanceof Number n && n.longValue() > 0L) {
+                return n.longValue();
             }
         }
         return fallback;

@@ -27,6 +27,13 @@ sourceSets.main.resources {
 }
 
 repositories {
+    mavenCentral {
+        content {
+            includeGroupByRegex 'org\\.junit(\\..*)?'
+            includeGroup 'org.opentest4j'
+            includeGroup 'org.apiguardian'
+        }
+    }
     // Add here additional repositories if required by some of the dependencies below.
 
     // 轮椅要调用 AE2 的合成终端界面，这里只拿编译期 API。
@@ -136,6 +143,23 @@ dependencies {
     // AE2 的编译期 API（不参与打包，也不会被强制要求存在）
     compileOnly 'appeng:appliedenergistics2:19.2.18@jar'
 
+    // 可选 JEI 编译期 API（客户端装有 JEI 时自动启用配方对比与补全，纯服务端无依赖）
+    compileOnly 'maven.modrinth:jei:RI8WCow6'
+
+    testImplementation platform('org.junit:junit-bom:5.10.2')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+neoForge {
+    unitTest {
+        enable()
+        testedMod = mods.getByName(project.mod_id)
+    }
+}
+
+dependencies {
+
     // Example optional mod dependency with JEI
     // The JEI API is declared for compile time use, while the full JEI artifact is used at runtime
     // compileOnly "mezz.jei:jei-${mc_version}-common-api:${jei_version}"
@@ -199,6 +223,10 @@ publishing {
 
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8' // Use the UTF-8 charset for Java compilation
+}
+
+tasks.named('test', Test) {
+    useJUnitPlatform()
 }
 
 // IDEA no longer automatically downloads sources/javadoc jars for dependencies, so we need to explicitly enable the behavior.

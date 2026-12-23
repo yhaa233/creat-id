@@ -2,8 +2,10 @@ package com.dianzhong.creatid;
 
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.common.Mod;
+import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
+import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -19,10 +21,19 @@ public class CreatId {
     public static final Logger LOGGER = LoggerFactory.getLogger("creat-id");
 
     public CreatId(IEventBus modEventBus) {
+        modEventBus.addListener(JeiOverridesNetwork::registerPayloads);
         NeoForge.EVENT_BUS.addListener(this::onRegisterCommands);
         NeoForge.EVENT_BUS.addListener(this::onServerStarted);
+        NeoForge.EVENT_BUS.addListener(this::onServerStopping);
         NeoForge.EVENT_BUS.addListener(this::onDatapackSync);
-        LOGGER.info("creat-id loaded: recipe probing is read-only");
+        if (FMLEnvironment.dist.isClient()) {
+            CreatIdClientHooks.register();
+        }
+        LOGGER.info("creat-id loaded: recipe probing is read-only (+ optional JEI reconciliation)");
+    }
+
+    private void onServerStopping(ServerStoppingEvent event) {
+        JeiOverridesNetwork.clearServerStreams();
     }
 
     /** 进游戏（服务端启动）就自动建立索引并导出一份完整配方表，不需要玩家敲命令。 */
